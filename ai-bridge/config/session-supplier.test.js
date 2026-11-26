@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { buildSessionClaudeConfig, buildSessionClaudeSettingsOverride, buildSessionCodexConfig, resolveSessionCodexModel, resolveSessionSupplier } from './session-supplier.js';
 import { setModelEnvironmentVariables } from '../utils/model-utils.js';
-import { buildCodexNativeRuntime, computeCodexRuntimeFingerprint } from '../services/codex/codex-native-runtime-config.js';
+import { buildCodexNativeRuntime, buildCodexProviderLaunchConfig, computeCodexRuntimeFingerprint } from '../services/codex/codex-native-runtime-config.js';
 
 const claudeProvider = (name, auth = 'ANTHROPIC_AUTH_TOKEN') => ({
   settingsConfig: { env: {
@@ -88,6 +88,39 @@ test('Codex suppliers keep native history in the same home while isolating launc
   assert.equal(JSON.stringify(config), before);
 });
 
+test('a Codex supplier with only an experimental bearer token stays selectable', () => {
+  const provider = {
+    configToml: [
+      'model_provider = "Relay"',
+      '[model_providers.Relay]',
+      'name = "Relay"',
+      'base_url = "https://relay.example.invalid/v1"',
+      'wire_api = "responses"',
+      'experimental_bearer_token = "fixture-bearer-secret"',
+      '[model_providers.Relay.models.gpt-6.1-sol]',
+      'name = "GPT-6.1 Sol"',
+    ].join('\n'),
+    authJson: '',
+  };
+  const supplier = buildSessionCodexConfig('relay', {
+    config: { codex: { providers: { relay: provider } } },
+    baseEnv: {},
+  });
+  assert.equal(supplier.authMode, 'managed');
+  assert.equal(supplier.apiKey, '');
+  const entry = supplier.extraConfig.model_providers[supplier.modelProvider];
+  assert.equal(entry.experimental_bearer_token, 'fixture-bearer-secret');
+  assert.equal(entry.requires_openai_auth, false);
+  assert.equal(entry.models, undefined);
+  const launch = buildCodexProviderLaunchConfig({
+    modelProvider: supplier.modelProvider,
+    config: supplier.extraConfig,
+    env: {},
+  });
+  assert.equal(launch.env[entry.env_key] ?? launch.env.CCGUI_CODEX_BEARER_TOKEN, 'fixture-bearer-secret');
+  assert.equal(launch.configArgs.join(' ').includes('fixture-bearer-secret'), false);
+});
+
 test('native login bindings preserve authorization and cannot silently select another supplier', () => {
   const id = '__codex_cli_login__';
   const dependencies = { config, codexState: () => ({ currentId: id, access: 'cli_login' }) };
@@ -126,7 +159,6 @@ test('a missing named Codex provider must not silently route its key to OpenAI',
 
 test('the active Codex supplier runs natively when its fragment relies on config.toml or its own auth (#2099)', () => {
   const fragments = {
-    bearer: 'model_provider="relay"\n[model_providers.relay]\nbase_url="https://relay.example.invalid/v1"\nexperimental_bearer_token="fixture-token"',
     header: 'model_provider="relay"\n[model_providers.relay]\nbase_url="https://relay.example.invalid/v1"\nhttp_headers={Authorization="Bearer fixture-token"}',
     globalTable: 'model_provider="relay"\nmodel="fixture-model"',
     noKey: 'model_provider="relay"\n[model_providers.relay]\nbase_url="https://relay.example.invalid/v1"',
