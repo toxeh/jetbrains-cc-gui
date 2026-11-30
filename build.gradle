@@ -402,6 +402,7 @@ def localNodePath = getLocalProperty('node.path')
 
 tasks.register('buildWebview', Exec) {
     workingDir webviewDir
+    environment 'CCGUI_PLUGIN_VERSION', project.version.toString()
     environment 'VITE_ENABLE_VCONSOLE', enableVConsoleInWebview ? 'true' : 'false'
 
     // Determine npm command path with robust detection
