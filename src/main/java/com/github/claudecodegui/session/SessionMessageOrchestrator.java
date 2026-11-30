@@ -174,7 +174,7 @@ public class SessionMessageOrchestrator {
             LOG.info("[History] Skipping live-narrative reload retry; session changed or busy");
             return;
         }
-        loadFromServer(() -> false, true, true);
+        loadFromServer(() -> false, HistoryRead.FOREGROUND, true);
     }
 
     @FunctionalInterface
@@ -320,7 +320,7 @@ public class SessionMessageOrchestrator {
 
     /** Load provider history without letting obsolete reads replace a newer transcript. */
     public CompletableFuture<Void> loadFromServer() {
-        return loadFromServer(() -> false, true);
+        return loadFromServer(() -> false, HistoryRead.FOREGROUND, false);
     }
 
     /**
@@ -328,18 +328,28 @@ public class SessionMessageOrchestrator {
      * parsing and the final state commit so stale restore work cannot replace a newer transcript.
      */
     public CompletableFuture<Void> loadFromServer(HistoryLoadCancellation cancellation) {
-        return loadFromServer(cancellation, false);
+        return loadFromServer(cancellation, HistoryRead.RESTORE, false);
+    }
+
+    private enum HistoryRead { FOREGROUND, RESTORE, SHARED_CODEX }
+
+    /** Read the shared transcript without claiming loading state or retiring an open thread. */
+    public CompletableFuture<Void> refreshSharedCodexHistory(HistoryLoadCancellation cancellation) {
+        if (!"codex".equals(state.getProvider()) || state.getSessionId() == null || cancellation.isCancelled()) {
+            return CompletableFuture.completedFuture(null);
+        }
+        return loadFromServer(cancellation, HistoryRead.SHARED_CODEX, false).exceptionally(error -> {
+            // A failed display read must leave both the live transcript and the pending send intact.
+            LOG.debug("Shared Codex history refresh did not commit", error);
+            return null;
+        });
     }
 
     private CompletableFuture<Void> loadFromServer(HistoryLoadCancellation cancellation,
-                                                    boolean updateSharedLoadingState) {
-        return loadFromServer(cancellation, updateSharedLoadingState, false);
-    }
-
-    private CompletableFuture<Void> loadFromServer(HistoryLoadCancellation cancellation,
-                                                    boolean updateSharedLoadingState,
-                                                    boolean retry) {
-        if (!retry) {
+                                                    HistoryRead mode, boolean retry) {
+        boolean updateSharedLoadingState = mode == HistoryRead.FOREGROUND;
+        boolean sharedCodexRefresh = mode == HistoryRead.SHARED_CODEX;
+        if (!retry && !sharedCodexRefresh) {
             liveNarrativeRetryAttempt.set(0);
         }
         String requestedSessionId = state.getSessionId();
@@ -349,9 +359,17 @@ public class SessionMessageOrchestrator {
         String requestedCwd = state.getCwd();
         String requestedProvider = state.getProvider();
         Object loadingToken = new Object();
+        BooleanSupplier ownsLoad = () -> Objects.equals(requestedSessionId, state.getSessionId())
+                && Objects.equals(requestedCwd, state.getCwd())
+                && Objects.equals(requestedProvider, state.getProvider())
+                && switch (mode) {
+                    case SHARED_CODEX -> !cancellation.isCancelled();
+                    case FOREGROUND -> state.ownsLoading(loadingToken);
+                    case RESTORE -> !state.isLoading();
+                };
         List<ClaudeSession.Message> messagesBeforeLoad;
         synchronized (state.getMessageStateLock()) {
-            if (!updateSharedLoadingState && state.isLoading()) {
+            if (mode == HistoryRead.RESTORE && state.isLoading()) {
                 return CompletableFuture.failedFuture(new HistoryLoadNotCommittedException());
             }
             messagesBeforeLoad = state.getMessages();
@@ -403,14 +421,16 @@ public class SessionMessageOrchestrator {
                 boolean keptOlderLivePrefix = false;
                 checkHistoryLoadCancellation(cancellation);
                 synchronized (state.getMessageStateLock()) {
-                    if (!ownsHistoryLoad(loadingToken, requestedSessionId, requestedCwd, requestedProvider,
-                            updateSharedLoadingState)) {
+                    if (!ownsLoad.getAsBoolean()) {
                         LOG.info("Ignoring history result for a session that changed while loading");
                         requireRestoreCommit(updateSharedLoadingState);
                         return;
                     }
                     // Safety checks must see buffered stream deltas before replacement materializes them.
                     List<ClaudeSession.Message> currentMessages = this.state.getMessages();
+                    if (sharedCodexRefresh && loadedMessages.isEmpty()) {
+                        return;
+                    }
                     // A new row added during this read belongs to newer live work.
                     // Metadata patches keep the same row identities and remain valid.
                     if (!currentMessages.equals(messagesBeforeLoad)) {
@@ -433,10 +453,19 @@ public class SessionMessageOrchestrator {
                     // than what came back. Align the page to the live tail and keep
                     // the older live prefix instead of rejecting the reload — see
                     // mergeLoadedPageWithLivePrefix.
-                    List<ClaudeSession.Message> mergedMessages = "codex".equals(requestedProvider)
-                            ? CodexHistoryMerger.reconcile(loadedMessages, currentMessages) : pagedClaudeLoad
-                            ? mergeLoadedPageWithLivePrefix(loadedMessages, currentMessages, alignedAnchorIndex)
-                            : null;
+                    List<ClaudeSession.Message> mergedMessages;
+                    if (sharedCodexRefresh) {
+                        mergedMessages = CodexHistoryMerger.reconcileShared(loadedMessages, currentMessages);
+                        if (historyHasNotChangedSinceRead(mergedMessages, currentMessages)
+                                || !sharedHistoryCoversVisibleRows(loadedMessages, currentMessages, loadedStructure)) {
+                            return;
+                        }
+                    } else if ("codex".equals(requestedProvider)) {
+                        mergedMessages = CodexHistoryMerger.reconcile(loadedMessages, currentMessages);
+                    } else {
+                        mergedMessages = pagedClaudeLoad
+                                ? mergeLoadedPageWithLivePrefix(loadedMessages, currentMessages, alignedAnchorIndex) : null;
+                    }
                     if (mergedMessages != null) {
                         if (!"codex".equals(requestedProvider) && !MessageStructure.structuralBlockKeys(mergedMessages)
                                 .containsAll(MessageStructure.structuralBlockKeys(currentMessages))) {
@@ -497,12 +526,14 @@ public class SessionMessageOrchestrator {
                     }
                 }
             } catch (SessionHistoryNotFoundException e) {
+                if (sharedCodexRefresh) {
+                    return;
+                }
                 checkHistoryLoadCancellation(cancellation);
                 // A missing history file is an explicit stale-session signal, so unlike
                 // the stale-result guards above it clears the live transcript.
                 synchronized (state.getMessageStateLock()) {
-                    if (!ownsHistoryLoad(loadingToken, requestedSessionId, requestedCwd, requestedProvider,
-                            updateSharedLoadingState)) {
+                    if (!ownsLoad.getAsBoolean()) {
                         requireRestoreCommit(updateSharedLoadingState);
                         return;
                     }
@@ -518,8 +549,7 @@ public class SessionMessageOrchestrator {
                     throw new CompletionException(e);
                 }
                 synchronized (state.getMessageStateLock()) {
-                    if (!ownsHistoryLoad(loadingToken, requestedSessionId, requestedCwd, requestedProvider,
-                            updateSharedLoadingState)) {
+                    if (!ownsLoad.getAsBoolean()) {
                         requireRestoreCommit(updateSharedLoadingState);
                         return;
                     }
@@ -536,9 +566,11 @@ public class SessionMessageOrchestrator {
             } catch (CancellationException e) {
                 throw new CompletionException(e);
             } catch (Exception e) {
+                if (sharedCodexRefresh) {
+                    throw new CompletionException(e);
+                }
                 synchronized (state.getMessageStateLock()) {
-                    if (!ownsHistoryLoad(loadingToken, requestedSessionId, requestedCwd, requestedProvider,
-                            updateSharedLoadingState)) {
+                    if (!ownsLoad.getAsBoolean()) {
                         requireRestoreCommit(updateSharedLoadingState);
                         return;
                     }
@@ -946,6 +978,19 @@ public class SessionMessageOrchestrator {
         return true;
     }
 
+    /** Legacy rollouts have no native anchors. Verify text and tool coverage before switching representations. */
+    private static boolean sharedHistoryCoversVisibleRows(List<ClaudeSession.Message> loaded, List<ClaudeSession.Message> current,
+                                                         Set<String> loadedStructure) {
+        List<ClaudeSession.Message> confirmed = current.stream()
+                .filter(row -> !CodexHistoryMerger.isPendingSubmission(row) && !CodexHistoryMerger.isDisplayOnly(row)).toList();
+        if (loaded.stream().anyMatch(CodexHistoryMerger::hasNativeIdentity)
+                && confirmed.stream().allMatch(CodexHistoryMerger::hasNativeIdentity)) {
+            return true;
+        }
+        return historyKeepsLiveNarrative(loaded, confirmed, lastAlignedHistoryIndex(loaded, confirmed))
+                && historyPreservesCurrentStructure(loadedStructure, confirmed);
+    }
+
     /** Compare raw text without display-only block separators, preserving embedded newlines. */
     private static String historyTextContent(ClaudeSession.Message message) {
         JsonArray blocks = MessageStructure.findContentArray(message.raw);
@@ -1114,14 +1159,6 @@ public class SessionMessageOrchestrator {
         return page.has("sessionTitle") && !page.get("sessionTitle").isJsonNull()
                 ? page.get("sessionTitle").getAsString()
                 : null;
-    }
-
-    private boolean ownsHistoryLoad(Object token, String sessionId, String cwd, String provider,
-                                    boolean updateSharedLoadingState) {
-        return (updateSharedLoadingState ? state.ownsLoading(token) : !state.isLoading())
-                && Objects.equals(sessionId, state.getSessionId())
-                && Objects.equals(cwd, state.getCwd())
-                && Objects.equals(provider, state.getProvider());
     }
 
     /**

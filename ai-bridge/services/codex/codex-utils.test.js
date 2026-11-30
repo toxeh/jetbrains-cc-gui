@@ -89,11 +89,11 @@ test('treats a user agent without a proven release version as unknown', () => {
 });
 
 test('flags only a proven CLI version below the recommended minimum', () => {
-  assert.equal(CODEX_CLI_RECOMMENDED_MIN_VERSION, '0.160.0');
+  assert.equal(CODEX_CLI_RECOMMENDED_MIN_VERSION, '0.172.0');
   assert.equal(isCodexCliOutdated('0.123.0'), true);
   assert.equal(isCodexCliOutdated('0.159.9'), true);
-  assert.equal(isCodexCliOutdated('0.160.0'), false);
-  assert.equal(isCodexCliOutdated('0.164.0'), false);
+  assert.equal(isCodexCliOutdated('0.172.0'), false);
+  assert.equal(isCodexCliOutdated('0.171.9'), true);
   assert.equal(isCodexCliOutdated('1.0.0'), false);
   assert.equal(isCodexCliOutdated(null), false);
   assert.equal(isCodexCliOutdated('not-a-version'), false);

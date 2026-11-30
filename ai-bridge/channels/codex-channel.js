@@ -27,7 +27,7 @@ async function handleScopedCodexCommand(command, args, stdinData) {
           cwd: args[2] || null,
           permissionMode: args[3] || null,
           model: args[4] || null,
-        });
+        }, { sharedWriter: false });
         if (result.outcome !== 'completed') throw new Error(result.error || `Codex turn ${result.outcome}`);
       } finally {
         // channel-manager owns one command; its native child must not keep

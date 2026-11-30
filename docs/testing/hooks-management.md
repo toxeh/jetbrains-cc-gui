@@ -14,7 +14,7 @@ The reference is the pinned official `rust-v0.163.0` implementation:
 - [Native event labels and state keys](https://github.com/openai/codex/blob/rust-v0.163.0/codex-rs/hooks/src/lib.rs)
 - [Discovery and configuration layers](https://github.com/openai/codex/blob/rust-v0.163.0/codex-rs/hooks/src/engine/discovery.rs)
 
-Run the real CLI contract check with an installed 0.163.0 entry point:
+Run the real CLI contract check with an installed 0.172.0 entry point:
 
 ```powershell
 $env:CC_GUI_HOOKS_TEST_CLI = '<absolute path to codex.js or codex executable>'

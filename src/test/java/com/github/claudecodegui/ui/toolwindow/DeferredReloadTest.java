@@ -29,9 +29,11 @@ import static org.junit.Assert.assertTrue;
 public class DeferredReloadTest {
 
     @Test
-    public void reconcilesCompletedGrokTurnsFromFinalHistory() {
+    public void reconcilesCompletedGrokAndSharedCodexTurnsFromFinalHistory() {
         assertTrue(ClaudeChatWindow.shouldReconcileTranscriptAtStreamEnd("grok", "session-1"));
         assertFalse(ClaudeChatWindow.shouldReconcileTranscriptAtStreamEnd("grok", ""));
+        assertTrue(ClaudeChatWindow.shouldReconcileTranscriptAtStreamEnd("codex", "thread-id"));
+        assertFalse(ClaudeChatWindow.shouldReconcileTranscriptAtStreamEnd("codex", ""));
         assertFalse(ClaudeChatWindow.shouldReconcileTranscriptAtStreamEnd("claude", "session-1"));
     }
 

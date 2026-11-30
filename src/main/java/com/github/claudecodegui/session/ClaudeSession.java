@@ -1002,11 +1002,20 @@ public class ClaudeSession {
                 ? requestedClaudeUltracode : state.isClaudeUltracode();
 
         CompletableFuture<String> launch = launchClaude();
+        boolean refreshSharedThread = "codex".equals(state.getProvider()) && state.getSessionId() != null;
+        if (refreshSharedThread) {
+            launch = launch.thenCompose(channel -> messageOrchestrator.refreshSharedCodexHistory(
+                    () -> !state.isCurrentTurn(turnOwner) || manuallyInterrupted).thenApply(ignored -> channel));
+        }
         if (execution != null) {
             execution.bindLifecycle(launch);
         }
         return launch.thenCompose(chId -> {
             if (!state.isCurrentTurn(turnOwner)) {
+                return CompletableFuture.completedFuture(null);
+            }
+            if (refreshSharedThread && manuallyInterrupted) {
+                state.getExecutionState().finish(state.executionTurnForOwner(turnOwner), SessionExecutionState.Outcome.CANCELLED);
                 return CompletableFuture.completedFuture(null);
             }
             sendService.prepareContextCollector(contextCollector);

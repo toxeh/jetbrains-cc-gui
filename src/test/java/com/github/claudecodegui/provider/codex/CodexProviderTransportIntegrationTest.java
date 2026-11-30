@@ -278,42 +278,34 @@ public class CodexProviderTransportIntegrationTest {
         }
     }
 
-    /** Each explicit failed send settles over the real daemon without replaying a native turn. */
     @Test
-    public void writerRejectionEndsEachExplicitNormalSend() throws Exception {
+    public void stopWhileAnotherClientOwnsWriterCancelsSendBeforeDispatch() throws Exception {
         try (Fixture fixture = this.fixture("resume-writer-conflict")) {
-            for (int attempt = 1; attempt <= 2; attempt++) {
-                SDKResult result = fixture.send("th-test-root-0001").get(15, TimeUnit.SECONDS);
-                assertFalse(result.success);
-                assertTrue(result.error.contains("already has an active writer"));
-                assertEquals(attempt, fixture.callback.errors.get());
-                assertEquals(attempt, fixture.callback.events.stream()
-                        .filter(event -> "operationDone".equals(string(event, "kind"))).count());
-                assertEquals(attempt, fixture.trace().stream()
-                        .filter(event -> "thread/resume".equals(string(event, "method"))).count());
-            }
-            assertEquals(0, fixture.callback.completions.get());
+            CompletableFuture<SDKResult> send = fixture.send("th-test-root-0001");
+            fixture.awaitEvent("writerWaiting");
+            assertFalse(send.isDone());
+            assertFalse(fixture.bridge.abortCodexTurn("fixture", fixture.cwd.toString()).has("error"));
+            SDKResult result = send.get(15, TimeUnit.SECONDS);
+            assertTrue(result.cancelled);
+            assertEquals(0, fixture.callback.errors.get());
+            assertEquals(1, fixture.callback.completions.get());
             assertFalse(fixture.trace().stream().anyMatch(event -> "turn/start".equals(string(event, "method"))));
         }
     }
 
-    /** A native writer rejection finishes the receiver before the operation result reaches the page. */
     @Test
-    public void compactWriterRejectionEndsItsReceiverAndDoesNotDispatchCompaction() throws Exception {
+    public void stopWhileAnotherClientOwnsWriterCancelsCompactBeforeDispatch() throws Exception {
         try (Fixture fixture = this.fixture("resume-writer-conflict")) {
-            JsonObject result = fixture.bridge.compactCodex("fixture", fixture.cwd.toString(), "th-test-root-0001", fixture.callback)
-                    .get(15, TimeUnit.SECONDS);
-            assertTrue(result.toString(), result.get("error").getAsString().contains("already has an active writer"));
-            assertTrue(result.get("errorReported").getAsBoolean());
-            assertEquals(1, fixture.callback.errors.get());
-            assertEquals(0, fixture.callback.completions.get());
-            assertTrue(fixture.callback.events.stream().anyMatch(event -> "operationDone".equals(string(event, "kind"))));
+            CompletableFuture<JsonObject> compact = fixture.bridge.compactCodex(
+                    "fixture", fixture.cwd.toString(), "th-test-root-0001", fixture.callback);
+            fixture.awaitEvent("writerWaiting");
+            assertFalse(compact.isDone());
+            assertFalse(fixture.bridge.abortCodexTurn("fixture", fixture.cwd.toString()).has("error"));
+            JsonObject result = compact.get(15, TimeUnit.SECONDS);
+            assertEquals(result.toString(), "cancelled", string(result, "outcome"));
+            assertEquals(0, fixture.callback.errors.get());
+            assertEquals(1, fixture.callback.completions.get());
             assertFalse(fixture.trace().stream().anyMatch(event -> "thread/compact/start".equals(string(event, "method"))));
-            JsonObject second = fixture.bridge.compactCodex("fixture", fixture.cwd.toString(), "th-test-root-0001", fixture.callback)
-                    .get(15, TimeUnit.SECONDS);
-            assertTrue(second.has("error"));
-            assertEquals(2, fixture.callback.errors.get());
-            assertEquals(2, fixture.trace().stream().filter(event -> "thread/resume".equals(string(event, "method"))).count());
         }
     }
 
@@ -359,19 +351,24 @@ public class CodexProviderTransportIntegrationTest {
 
     /** A first restored compact cannot strand its writer in a channel the next send abandons. */
     @Test
-    public void restoredCompactAndTheNextSendReuseOneNativeRuntime() throws Exception {
+    public void restoredCompactAndTheNextSendResumeTheSameThread() throws Exception {
         try (Fixture fixture = this.fixture("early-notification")) {
             ClaudeSession session = new ClaudeSession(null, null, fixture.bridge, null);
             session.setProvider("codex");
             session.setSessionInfo("th-test-root-0001", fixture.cwd.toString());
             assertTrue(fixture.bridge.compactCodex(session.getChannelId(), session.getCwd(),
                     session.getSessionId(), fixture.callback).get(15, TimeUnit.SECONDS).get("success").getAsBoolean());
+            long compactPid = fixture.peerPid();
+            ProcessHandle compactWriter = ProcessHandle.of(compactPid).orElse(null);
+            if (compactWriter != null) compactWriter.onExit().get(15, TimeUnit.SECONDS);
             String channel = session.launchClaude().get(5, TimeUnit.SECONDS);
             assertEquals("codex", channel);
             SDKResult reply = fixture.bridge.sendMessage(channel, "after compact", session.getSessionId(),
                     session.getCwd(), List.of(), "default", "test-model", "", "medium", null,
                     fixture.callback, "next-message", new JsonObject()).get(15, TimeUnit.SECONDS);
             assertTrue(reply.success);
+            // Each new fixture peer writes a fresh trace file.
+            assertTrue(compactPid != fixture.peerPid());
             assertEquals(1, fixture.trace().stream().filter(event -> "thread/resume".equals(string(event, "method"))).count());
             assertEquals(1, fixture.trace().stream().filter(event -> "initialize".equals(string(event, "method"))).count());
             assertEquals(2, fixture.callback.completions.get());
@@ -412,7 +409,6 @@ public class CodexProviderTransportIntegrationTest {
             assertEquals(1, fixture.callback.completions.get());
             assertTrue(fixture.trace().stream().anyMatch(event -> "server_response".equals(string(event, "kind"))));
             long peerPid = fixture.peerPid();
-            assertTrue(ProcessHandle.of(peerPid).orElseThrow().isAlive());
             JsonObject release = fixture.bridge.releaseCodexThread("fixture", fixture.cwd.toString(), "th-test-root-0001")
                     .get(15, TimeUnit.SECONDS);
             assertFalse(release.toString(), release.has("error"));

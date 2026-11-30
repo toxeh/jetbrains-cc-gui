@@ -186,6 +186,8 @@ public class CodexSDKBridge extends BaseSDKBridge {
                     callback.onMessage("session_id", threadId);
                 }
             }
+        } else if ("writerWaiting".equals(kind)) {
+            callback.onMessage("status", ClaudeCodeGuiBundle.message("status.codexWaitingForWriter"));
         } else if ("interactionResolved".equals(kind)) {
             JsonObject payload = data.has("payload") && data.get("payload").isJsonObject()
                     ? data.getAsJsonObject("payload") : new JsonObject();

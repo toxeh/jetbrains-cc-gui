@@ -29,6 +29,34 @@ public class CodexHistoryMergerTest {
         assertEquals(List.of(legacy, uncertain), CodexHistoryMerger.reconcile(List.of(legacy), List.of(first, uncertain)));
     }
 
+    @Test
+    public void sharedHistoryMatchesTheSameNativeUserAfterItsLocalClientIdDisappearsOnDisk() {
+        var live = row("IDE question", "native", "client", "item");
+        var stored = row("IDE question", "native", null, "item");
+        var reply = row("external", "native", null, "external");
+        var pending = row("pending", null, "new-client", null);
+        assertEquals(List.of(live, reply, pending),
+                CodexHistoryMerger.reconcileShared(List.of(stored), List.of(live, reply, pending)));
+        assertEquals(List.of(live, reply, pending),
+                CodexHistoryMerger.reconcileShared(List.of(stored, reply), List.of(live, pending)));
+    }
+
+    @Test
+    public void sharedRefreshRetainsTransientPlanAndCompactionBeforeNewExternalTurns() {
+        var question = row("IDE", "native", null, "user");
+        var marker = com.google.gson.JsonParser.parseString("""
+                {"message":{"content":[{"type":"tool_use","name":"todowrite","id":"codex-plan-operation"}]}}
+                """).getAsJsonObject();
+        var plan = new ClaudeSession.Message(ClaudeSession.Message.Type.ASSISTANT, "", marker);
+        var compact = row("", "native", null, "codex-compaction-operation:turn");
+        var answer = row("local", "native", null, "answer");
+        var external = row("chat", "native", null, "external");
+        var loaded = List.of(question, answer, external);
+        var refreshed = CodexHistoryMerger.reconcileShared(loaded, List.of(question, plan, compact, answer));
+        assertEquals(List.of(question, plan, compact, answer, external), refreshed);
+        assertEquals(refreshed, CodexHistoryMerger.reconcileShared(loaded, refreshed));
+    }
+
     private ClaudeSession.Message row(String text, String source, String client, String item) {
         JsonObject raw = new JsonObject();
         raw.addProperty("uuid", text);

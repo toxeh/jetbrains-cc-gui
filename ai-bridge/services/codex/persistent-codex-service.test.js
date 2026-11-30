@@ -324,7 +324,12 @@ test('a delayed title check cannot revive a crashed conversation runtime', async
 test('an authoritative completed plan remains executable and rejects substituted text', async () => {
   const data = { channelId: 'completed-plan', cwd: testCwd, codexCommandPrefix: peerCommandPrefix('native-items'),
     message: 'plan a change', clientMessageId: 'plan-first' };
-  await codexSendPersistent(data);
+  await codexSendPersistent(data, { titleDependencies: { enabled: async () => false } });
+  const deadline = Date.now() + 3000;
+  while (getCodexRuntimeSnapshot().sessions[0].state !== 'stopped' && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal(getCodexRuntimeSnapshot().sessions[0].state, 'stopped', 'the reviewed plan survives idle handoff');
   const event = codexEvents().find(entry => entry.kind === 'planUpdated' && entry.payload.authoritative);
   const execution = { ...data, threadId: event.threadId, planItemId: event.payload.item.id,
     planText: event.payload.item.text };

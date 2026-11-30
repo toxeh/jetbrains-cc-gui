@@ -73,6 +73,7 @@ import java.awt.event.WindowAdapter;
 import java.awt.event.WindowEvent;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
@@ -160,6 +161,7 @@ public class ClaudeChatWindow {
         @Override
         public void windowActivated(WindowEvent event) {
             resumePendingSurfaceWork("window_activated");
+            refreshVisibleSharedCodexThread();
         }
 
         @Override
@@ -823,6 +825,7 @@ public class ClaudeChatWindow {
             }
             ensureWebviewInitialized(false);
             chatWindowDelegate.markTabReadIfVisible();
+            refreshVisibleSharedCodexThread();
             webviewWatchdog.markTabActivated();
             webviewInitializer.onTabActivated();
             JBCefBrowser currentBrowser = browser;
@@ -855,6 +858,15 @@ public class ClaudeChatWindow {
         // JCEF child. Waiting one EDT turn is essential for empty tabs because they
         // have no later DOM update that would incidentally repaint the native surface.
         ApplicationManager.getApplication().invokeLater(repaint);
+    }
+
+    private void refreshVisibleSharedCodexThread() {
+        ClaudeSession current = session;
+        if (!disposed && frontendReady && mainPanel.isShowing() && isWebviewActive()
+                && current != null && "codex".equals(current.getProvider()) && current.getSessionId() != null
+                && !hasTurnInFlight(current) && !current.isLoading()) {
+            requestSessionReload(current.getSessionId());
+        }
     }
 
     /** Selects publication, cached presentation, or the legacy windowed activation path. */
@@ -2936,7 +2948,7 @@ public class ClaudeChatWindow {
     }
 
     static boolean shouldReconcileTranscriptAtStreamEnd(String provider, String sessionId) {
-        return ("grok".equals(provider) || "zcode".equals(provider)) && sessionId != null && !sessionId.isBlank();
+        return ("grok".equals(provider) || "zcode".equals(provider) || "codex".equals(provider)) && sessionId != null && !sessionId.isBlank();
     }
 
     /**
@@ -2982,7 +2994,8 @@ public class ClaudeChatWindow {
                 deferredReload.hasPending(),
                 streamActive,
                 snapshotBuildPending,
-                current != null && current.isBusy())) {
+                current != null && (current.isBusy()
+                        || "codex".equals(current.getProvider()) && hasTurnInFlight(current)))) {
             case DRAIN:
                 LOG.info("[ClaudeChatWindow] safety-draining deferred reload (no stream-end edge followed the defer)");
                 drainDeferredReload();
@@ -3067,7 +3080,11 @@ public class ClaudeChatWindow {
         // follow-up reload. Two independent guards; neither alone is sufficient.
         ClaudeSession current = session;
         long committedBefore = current.getCommittedHistoryLoadCount();
-        current.loadFromServer().whenComplete((v, ex) -> {
+        CompletableFuture<Void> reload = "codex".equals(current.getProvider())
+                ? current.getOrchestrator().refreshSharedCodexHistory(() -> disposed || current != session
+                        || !isSessionActive(targetSessionId) || hasTurnInFlight(current) || current.isLoading())
+                : current.loadFromServer();
+        reload.whenComplete((v, ex) -> {
             if (ex != null) {
                 LOG.warn("[ClaudeChatWindow] session reload failed", ex);
             } else {
@@ -3174,7 +3191,13 @@ public class ClaudeChatWindow {
             // once the turn is idle so derived edit statistics use final data.
             this.deferredReload.defer(current.getSessionId());
         }
-        this.drainDeferredReload();
+        if (current != null && "codex".equals(current.getProvider()) && hasTurnInFlight(current)) {
+            // The stream can end before the native terminal. Include any external turn
+            // that committed between the pre-send read and acquisition of the writer.
+            scheduleDeferredReloadSafetyDrain();
+        } else {
+            drainDeferredReload();
+        }
 
         if (session == null) {
             return;

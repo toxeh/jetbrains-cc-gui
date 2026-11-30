@@ -290,8 +290,8 @@ test('tells the first send about an outdated CLI and not the sends after it', as
     assert.equal(warnings.length, 1);
     assert.equal(warnings[0].payload.method, 'cliVersionOutdated');
     assert.equal(warnings[0].payload.version, '0.159.0');
-    assert.equal(warnings[0].payload.minimumVersion, '0.160.0');
-    assert.match(warnings[0].payload.message, /Codex CLI 0\.159\.0 .*0\.160\.0/);
+    assert.equal(warnings[0].payload.minimumVersion, '0.172.0');
+    assert.match(warnings[0].payload.message, /Codex CLI 0\.159\.0 .*0\.172\.0/);
   } finally { await fixture.service.resetRuntime(); }
 });
 
@@ -317,7 +317,7 @@ test('repeats the outdated CLI notice for a new runtime, which may run a differe
 });
 
 for (const [label, userAgent] of [
-  ['a CLI at the recommended minimum', 'codemoss_intellij/0.160.0 (Mac OS 27.0.1; arm64) unknown'],
+  ['a CLI at the recommended minimum', 'codemoss_intellij/0.172.0 (Mac OS 27.0.1; arm64) unknown'],
   ['a user agent without a release version', 'codex-test-peer/1.0'],
   ['a local CLI build', 'codemoss_intellij/0.0.0 (Mac OS 27.0.1; arm64) unknown'],
 ]) {
@@ -2162,6 +2162,88 @@ test('a shared resume rejection fails compact truthfully and a later explicit re
   }
 });
 
+test('shared chat returns a cold reader to idle and keeps the same thread after waiting', async () => {
+  const { service, dispatchCounts, events, getClient } = makeService({ serviceOpts: { sharedWriter: true } });
+  try {
+    await service.preconnect({ threadId: THREAD_ID });
+    await service.readOnly('thread/read', { threadId: THREAD_ID });
+    await waitFor(() => service.state === 'stopped');
+    assert.equal(dispatchCounts.get('thread/resume') ?? 0, 0);
+    await service.ensureRuntime();
+    const client = getClient();
+    const request = client.request.bind(client);
+    let attempts = 0;
+    client.request = (method, params, options) => {
+      if (method === 'thread/resume' && ++attempts <= 2) {
+        return Promise.reject(new ClassifiedError('RPC_ERROR', `thread ${params.threadId} already has an active writer`,
+          { method, rpcCode: -32600 }));
+      }
+      return request(method, params, options);
+    };
+    const first = service.enqueueOperation({ kind: 'send', markerPayload: { input: [] } });
+    await waitFor(() => eventsOf(events, 'writerWaiting').length === 1);
+    assert.equal(service.stopOperation(first.clientOperationId).stopped, true);
+    assert.equal((await first.promise).outcome, 'cancelled');
+    assert.equal(dispatchCounts.get('turn/start') ?? 0, 0);
+    const next = service.send({ input: [{ type: 'text', text: 'send once' }] });
+    assert.equal((await next).outcome, 'completed');
+    assert.equal(attempts, 3);
+    assert.equal(eventsOf(events, 'writerWaiting').length, 2);
+    assert.equal(dispatchCounts.get('turn/start'), 1);
+    assert.equal(dispatchCounts.get('thread/start') ?? 0, 0);
+    await waitFor(() => service.state === 'stopped');
+    assert.equal(service.rootThreadId, THREAD_ID);
+    assert.equal(eventsOf(events, 'runtimeReset').length, 0);
+  } finally { await service.resetRuntime(); }
+});
+
+test('shared writer waits for child activity, pending interactions and reads, then confirms exit before a queued send', async () => {
+  const { service, events, getClient, getPeer, dispatchCounts } = makeService({
+    scenario: 'child-interaction', serviceOpts: { sharedWriter: true },
+  });
+  let endRead;
+  let endExit;
+  try {
+    assert.equal((await service.send({ input: [] })).outcome, 'completed');
+    const client = getClient();
+    const peer = getPeer();
+    await waitFor(() => eventsOf(events, 'interactionRequested').length > 0);
+    const interaction = eventsOf(events, 'interactionRequested')[0];
+    await new Promise(done => setTimeout(done, 100));
+    assert.equal(client.alive, true);
+    const activity = kind => peer.notify({ method: 'item/completed', params: { threadId: THREAD_ID, turnId: 'parent',
+      item: { id: kind, type: 'subAgentActivity', agentThreadId: 'another-child', kind } } });
+    activity('started');
+    await waitFor(() => service.threads.get('another-child')?.state === 'running');
+    service.respondInteractionError(interaction.payload.rpcId, -32001, 'dismissed by fixture');
+    await new Promise(done => setTimeout(done, 100));
+    assert.equal(client.alive, true);
+    const nativeRequest = client.request.bind(client);
+    const readGate = new Promise(resolve => { endRead = resolve; });
+    client.request = async (method, ...args) => {
+      if (method === 'model/list') await readGate;
+      return nativeRequest(method, ...args);
+    };
+    const reading = service.readOnly('model/list');
+    activity('completed');
+    await new Promise(done => setTimeout(done, 100));
+    assert.equal(client.alive, true);
+    const exitGate = new Promise(resolve => { endExit = resolve; });
+    const nativeExit = client.waitForExit.bind(client);
+    client.waitForExit = async () => { await nativeExit(); await exitGate; };
+    endRead();
+    await reading;
+    await waitFor(() => service.state === 'draining');
+    const next = service.send({ input: [] });
+    assert.equal(dispatchCounts.get('initialize'), 1);
+    assert.equal(service.queue.length, 1);
+    endExit();
+    assert.equal((await next).outcome, 'completed');
+    assert.equal(dispatchCounts.get('initialize'), 2);
+    assert.equal(dispatchCounts.get('thread/resume'), 1);
+  } finally { endRead?.(); endExit?.(); await service.resetRuntime(); }
+});
+
 function explainClosingThread(threadId) {
   return new ClassifiedError('RPC_ERROR', `thread ${threadId} is closing; retry thread/resume after the thread is closed`, {
     method: 'thread/resume', rpcCode: -32600,
@@ -2260,6 +2342,9 @@ for (const [label, error] of [
   ['writer occupancy', new ClassifiedError('RPC_ERROR', `thread ${THREAD_ID} already has an active writer`, {
     method: 'thread/resume', rpcCode: -32600,
   })],
+  ['writer occupancy on another thread', new ClassifiedError('RPC_ERROR', 'thread other already has an active writer', {
+    method: 'thread/resume', rpcCode: -32600,
+  })],
   ['missing history', new ClassifiedError('RPC_ERROR', `no rollout found for thread id ${THREAD_ID}`, {
     method: 'thread/resume', rpcCode: -32600,
   })],
@@ -2275,7 +2360,9 @@ for (const [label, error] of [
   ['an unclassified error', new Error(explainClosingThread(THREAD_ID).message)],
 ]) {
   test(`resume does not silently retry ${label}`, async () => {
-    const { service, getClient, dispatchCounts } = makeService();
+    const { service, getClient, dispatchCounts } = makeService({
+      serviceOpts: { sharedWriter: label !== 'writer occupancy' },
+    });
     let resumes = 0;
     try {
       await service.ensureRuntime();

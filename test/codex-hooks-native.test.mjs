@@ -8,8 +8,8 @@ import { CodexAppServerClient } from '../ai-bridge/services/codex/codex-appserve
 const cli = process.env.CC_GUI_HOOKS_TEST_CLI;
 
 // This only lists local hooks. It does not log in, execute hooks, or call a model.
-test('Codex 0.163.0 reads per-handler user state for TOML and JSON hooks', {
-  skip: !cli && 'Set CC_GUI_HOOKS_TEST_CLI to the pinned 0.163.0 CLI entry point',
+test('Codex 0.172.0 reads per-handler user state for TOML and JSON hooks', {
+  skip: !cli && 'Set CC_GUI_HOOKS_TEST_CLI to the pinned 0.172.0 CLI entry point',
   timeout: 60_000,
 }, async () => {
   const temporaryRoot = tmpdir();

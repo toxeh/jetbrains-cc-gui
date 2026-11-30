@@ -149,8 +149,8 @@ describe('Codex CLI version notice', () => {
       currentProviderRef, currentSessionIdRef: { current: 'root' } }, () => translated));
     const emit = (version: string, { channelId = 'C', sessionEpoch = 'epoch', rootThreadId = null as string | null } = {}) =>
       act(() => window.onCodexRuntimeEvent?.(JSON.stringify({ kind: 'nativeWarning', channelId, sessionEpoch,
-        rootThreadId, payload: { method: 'cliVersionOutdated', version, minimumVersion: '0.160.0',
-          message: `Codex CLI ${version} is older than 0.160.0.` } })));
+        rootThreadId, payload: { method: 'cliVersionOutdated', version, minimumVersion: '0.172.0',
+          message: `Codex CLI ${version} is older than 0.172.0.` } })));
     return { addToast, emit, currentProviderRef };
   };
 
@@ -173,7 +173,7 @@ describe('Codex CLI version notice', () => {
   it('shows a localized notice with the versions', () => {
     const { addToast, emit } = setup();
     emit('0.159.0');
-    expect(addToast).toHaveBeenCalledExactlyOnceWith('chat.codexCliOutdated|0.159.0|0.160.0', 'warning');
+    expect(addToast).toHaveBeenCalledExactlyOnceWith('chat.codexCliOutdated|0.159.0|0.172.0', 'warning');
     expect(sendBridgeEvent).not.toHaveBeenCalled();
   });
 

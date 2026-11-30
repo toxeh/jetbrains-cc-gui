@@ -164,7 +164,7 @@ function resolveCliPlan(stdinData) {
  * Get (or create) the persistent service for this chat host. A launch-config
  * fingerprint change rebuilds the service at the service's idle boundary.
  */
-function ensureSessionService(stdinData, { nativeEnvironmentDependencies = {} } = {}) {
+function ensureSessionService(stdinData, { nativeEnvironmentDependencies = {}, sharedWriter = true } = {}) {
   const sessionKey = sessionKeyOf(stdinData);
   const existing = sessionServices.get(sessionKey);
   // Controls and catalog reads carry only routing data. Preserve the launch
@@ -277,6 +277,7 @@ function ensureSessionService(stdinData, { nativeEnvironmentDependencies = {} } 
   }
 
   const service = new CodexAppServerService({
+    sharedWriter,
     sessionEpoch: String(stdinData?.sessionEpoch ?? Date.now()),
     channelId: String(stdinData?.channelId ?? stdinData?.sessionId ?? 'codex'),
     launchOptions,
@@ -481,8 +482,8 @@ function waitForOperationThreadId(service, operation, signal) {
 }
 
 /** Long operation: runs inside the daemon commandQueue until terminal. */
-export async function codexSendPersistent(stdinData, { titleDependencies = {}, nativeEnvironmentDependencies = {} } = {}) {
-  const { service, sessionKey } = ensureSessionService(stdinData, { nativeEnvironmentDependencies });
+export async function codexSendPersistent(stdinData, { titleDependencies = {}, nativeEnvironmentDependencies = {}, sharedWriter = true } = {}) {
+  const { service, sessionKey } = ensureSessionService(stdinData, { nativeEnvironmentDependencies, sharedWriter });
   const entry = sessionServices.get(sessionKey);
   const firstNewThread = !stdinData?.threadId && !service.rootThreadId && !service.desiredThreadId;
   const clientMessageId = stdinData?.clientMessageId
@@ -507,7 +508,7 @@ export async function codexSendPersistent(stdinData, { titleDependencies = {}, n
   if (firstNewThread && !entry.titleAttempted) {
     if (!entry.titleAbort || entry.titleAbort.signal.aborted) entry.titleAbort = new AbortController();
     const { signal } = entry.titleAbort;
-    const titleTask = (async () => {
+    const titleTask = service.withRuntimeWork(async () => {
       const threadId = await waitForOperationThreadId(service, operation, signal);
       if (!threadId || signal.aborted || entry.titleAttempted) return;
       // Claim only a created thread, so failed bootstraps leave queued retries eligible.
@@ -529,7 +530,7 @@ export async function codexSendPersistent(stdinData, { titleDependencies = {}, n
           cwd: stdinData.cwd, timeoutMs: 15_000, signal,
         }),
       }, titleDependencies);
-    })();
+    });
     // Several sends can queue before bootstrap; teardown must cancel and await
     // all their listeners even though only the first created thread gets named.
     entry.titleTask = Promise.all([entry.titleTask, titleTask]).then(() => {});
@@ -556,21 +557,20 @@ export async function codexExecutePlanPersistent(stdinData) {
   const reviewed = service.snapshot().planItems.find(item => item.id === planItemId
     && item.threadId === threadId && item.authoritative && item.text?.trim() === text);
   if (!reviewed) throw stalePlan();
-  const generation = service.runtimeGeneration;
-  // Verify the native latest turn as another client can replace the reviewed
-  // plan while this browser still displays its earlier version.
-  const page = await service.readOnly('thread/turns/list', {
-    threadId, limit: 1, sortDirection: 'desc', itemsView: 'full',
-  });
-  if (!Array.isArray(page?.data)) throw new Error('Native plan verification returned no turn page');
-  const latest = page.data[0];
-  const nativePlan = latest?.items?.find(item => item.type === 'plan' && item.id === planItemId);
-  if (latest?.id !== reviewed.turnId || latest?.status !== 'completed' || nativePlan?.text?.trim() !== text
-      || service.runtimeGeneration !== generation || service.rootThreadId !== threadId
-      || service.busy || service.queue.length > 0) throw stalePlan();
   const operation = service.enqueueOperation({
     kind: 'send',
     threadId,
+    beforeDispatch: async () => {
+      const generation = service.runtimeGeneration;
+      const page = await service.readOnly('thread/turns/list', {
+        threadId, limit: 1, sortDirection: 'desc', itemsView: 'full',
+      });
+      if (!Array.isArray(page?.data)) throw new Error('Native plan verification returned no turn page');
+      const latest = page.data[0];
+      const nativePlan = latest?.items?.find(item => item.type === 'plan' && item.id === planItemId);
+      if (latest?.id !== reviewed.turnId || latest?.status !== 'completed' || nativePlan?.text?.trim() !== text
+          || service.runtimeGeneration !== generation || service.rootThreadId !== threadId) throw stalePlan();
+    },
     clientMessageId: stdinData?.clientMessageId || `cm-plan-${Date.now()}`,
     settings: {
       ...(service.desiredSettings || {}),
@@ -585,7 +585,9 @@ export async function codexExecutePlanPersistent(stdinData) {
   });
   captureOperationMarkers(operation);
   markerLine('[MESSAGE_START]');
-  return await operation.promise;
+  const result = await operation.promise;
+  if (operation.validationError) throw operation.validationError;
+  return result;
 }
 
 /** Long operation: native compaction via the session FIFO. */
@@ -634,8 +636,7 @@ export async function codexPreconnectPersistent(stdinData, { nativeEnvironmentDe
 }
 
 /** Execute a native read-only catalog/history request on the active session. */
-async function codexReadOnlyPersistent(method, stdinData = {}) {
-  const { service } = ensureSessionService(stdinData);
+async function codexReadOnlyPersistent(method, stdinData = {}, service = ensureSessionService(stdinData).service) {
   const params = { ...(stdinData.params ?? {}) };
   if (stdinData.cwd && method === 'thread/list' && params.cwd === undefined) params.cwd = stdinData.cwd;
   if (stdinData.cwd && method === 'skills/list' && params.cwds === undefined) params.cwds = [stdinData.cwd];
@@ -653,6 +654,11 @@ async function codexReadOnlyPersistent(method, stdinData = {}) {
 }
 
 export async function codexListThreadsPersistent(stdinData, { loadFavorites = favoritesService.loadFavorites } = {}) {
+  const { service } = ensureSessionService(stdinData);
+  return service.withRuntimeWork(() => listProjectThreads(service, stdinData, loadFavorites));
+}
+
+async function listProjectThreads(service, stdinData, loadFavorites) {
   const projectPath = stdinData?.params?.projectPath ?? stdinData?.cwd;
   const params = {
     cwd: null,
@@ -667,7 +673,7 @@ export async function codexListThreadsPersistent(stdinData, { loadFavorites = fa
   let threads;
   const visited = new Set();
   do {
-    result = await codexReadOnlyPersistent('thread/list', { ...stdinData, params });
+    result = await codexReadOnlyPersistent('thread/list', { ...stdinData, params }, service);
     // thread/list is global (cwd: null); skip pages with no row for this project so an empty list never offers "Load more".
     threads = filterCodexProjectThreads(await filterAvailableCodexThreads(result.data ?? []), projectPath);
     if (threads.length > 0 || result.nextCursor == null || visited.has(result.nextCursor)) break;
@@ -675,13 +681,12 @@ export async function codexListThreadsPersistent(stdinData, { loadFavorites = fa
     params.cursor = result.nextCursor;
   } while (true);
   const favorites = loadFavorites();
-  const { service } = ensureSessionService(stdinData);
   const saved = requestedCursor == null ? await readFavoriteCodexThreads({
     owner: service,
     scope: JSON.stringify({ projectPath, generation: service.runtimeGeneration, params: { ...params, cursor: undefined } }),
     firstPage: { ...result, data: threads }, favorites,
     matchProject: rows => filterCodexProjectThreads(rows, projectPath),
-    readPage: cursor => codexReadOnlyPersistent('thread/list', { ...stdinData, params: { ...params, cursor } }),
+    readPage: cursor => codexReadOnlyPersistent('thread/list', { ...stdinData, params: { ...params, cursor } }, service),
   }) : [];
   // A favorite catalog can outlive its rollout; recheck cached rows as well.
   const merged = [...new Map([...saved, ...threads].map(thread => [thread.id, thread])).values()];
@@ -722,7 +727,8 @@ export async function codexCountThreadMessagesPersistent(stdinData) {
     nativeHistoryCounters.set(service, owner);
   }
   const threadId = stdinData.threadId;
-  return { threadId, messageCount: await counter.count({ ...stdinData.params, id: threadId }) };
+  const messageCount = await service.withRuntimeWork(() => counter.count({ ...stdinData.params, id: threadId }));
+  return { threadId, messageCount };
 }
 
 /** Keeps descendant directories while honoring Windows case and project boundaries. */
@@ -745,17 +751,17 @@ export function filterCodexProjectThreads(threads, projectPath) {
 /** Projects native history through the same item adapter used by live messages. */
 export async function codexReadHistoryPagePersistent(stdinData) {
   const { service } = ensureSessionService(stdinData);
-  return await readNativeHistoryPage((method, params) => service.readOnly(method, params), {
+  return service.withRuntimeWork(() => readNativeHistoryPage((method, params) => service.readOnly(method, params), {
     threadId: stdinData.threadId, ...stdinData.params,
-  });
+  }));
 }
 
 /** Reads verified native child history or status without resuming either thread. */
 export async function codexReadSubagentPersistent(stdinData) {
   const { service } = ensureSessionService(stdinData);
-  return await readNativeSubagent((method, params) => service.readOnly(method, params), {
+  return service.withRuntimeWork(() => readNativeSubagent((method, params) => service.readOnly(method, params), {
     ...stdinData.params, rootThreadId: stdinData.threadId,
-  });
+  }));
 }
 
 export async function codexReadThreadPersistent(stdinData) {
@@ -770,7 +776,7 @@ export async function codexReadThreadPersistent(stdinData) {
         throw new Error('Native session-edits runtime changed; retry the read');
       }
     };
-    return await readCodexSessionEdits(async (method, nativeParams) => {
+    return service.withRuntimeWork(() => readCodexSessionEdits(async (method, nativeParams) => {
       assertOwner();
       await service.ensureRuntime();
       if (generation === null) { generation = service.runtimeGeneration; client = service.client; }
@@ -778,7 +784,7 @@ export async function codexReadThreadPersistent(stdinData) {
       const response = await service.readOnly(method, nativeParams);
       assertOwner();
       return response;
-    }, { threadId: stdinData.threadId ?? params.threadId });
+    }, { threadId: stdinData.threadId ?? params.threadId }));
   }
   const result = await codexReadOnlyPersistent('thread/read', { ...stdinData, params });
   if (params.includeTurns !== true || !result?.thread) return result;

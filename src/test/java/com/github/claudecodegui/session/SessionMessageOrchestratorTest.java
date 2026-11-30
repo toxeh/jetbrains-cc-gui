@@ -55,6 +55,34 @@ public class SessionMessageOrchestratorTest {
     }
 
     @Test
+    public void sharedCodexRefreshInsertsChatTurnsBeforePendingSendAndKeepsItsLoadingState() {
+        SessionState state = new SessionState();
+        state.setProvider("codex");
+        state.setSessionId("thread");
+        Object owner = state.beginTurn();
+        JsonObject raw = new JsonObject();
+        raw.addProperty("clientMessageId", "local-1");
+        state.addMessage(new ClaudeSession.Message(ClaudeSession.Message.Type.USER, "continue in IDEA", raw));
+
+        RecordingHistoryAccess history = new RecordingHistoryAccess();
+        history.providerHistory = List.of(createProviderMessage("user", "question from chat"),
+                createProviderMessage("assistant", "answer from chat"));
+        SessionMessageOrchestrator orchestrator = new SessionMessageOrchestrator(state, new MessageParser(),
+                new SessionCallbackFacade(null), history, (used, max) -> { }, 0, 0);
+        for (int i = 0; i < 2; i++) {
+            orchestrator.refreshSharedCodexHistory(() -> !state.isCurrentTurn(owner)).join();
+            assertEquals(List.of("question from chat", "answer from chat", "continue in IDEA"),
+                    state.getMessages().stream().map(row -> row.content).toList());
+            assertTrue(state.isLoading());
+            assertTrue(state.isBusy());
+        }
+        history.providerHistoryFailure = new SessionHistoryNotFoundException("thread", "/workspace");
+        orchestrator.refreshSharedCodexHistory(() -> false).join();
+        assertEquals("thread", state.getSessionId());
+        assertEquals(3, state.getMessages().size());
+    }
+
+    @Test
     public void updateUserMessageUuidsBackfillsMatchingLatestClaudeUserMessage() {
         SessionState state = new SessionState();
         state.setProvider("claude");

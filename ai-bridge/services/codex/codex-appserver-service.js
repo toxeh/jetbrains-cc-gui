@@ -98,6 +98,7 @@ export class CodexAppServerService extends EventEmitter {
    * @param {() => (CodexAppServerClient|Promise<CodexAppServerClient>)} opts.clientFactory creates a fresh
    *        client per runtime generation (tests inject the stdio peer).
    * @param {string} [opts.sessionEpoch] channel/session epoch for event envelopes.
+   * @param {boolean} [opts.sharedWriter] release an idle chat host and wait for other writers on resume.
    * @param {string} [opts.channelId]
    * @param {object} [opts.launchOptions] fingerprint-relevant launch inputs
    *        ({authMode, apiKey, baseUrl, codexHome, ...}); see
@@ -124,6 +125,7 @@ export class CodexAppServerService extends EventEmitter {
     compactAnnouncementBudgetMs = COMPACT_ANNOUNCEMENT_BUDGET_MS,
     asyncQuestionSteerTimeoutMs = ASYNC_QUESTION_STEER_TIMEOUT_MS,
     startupAttempts = 1,
+    sharedWriter = false,
   } = {}) {
     super();
     // clientFactory may also be assigned right after construction (the daemon
@@ -147,6 +149,10 @@ export class CodexAppServerService extends EventEmitter {
 
     this.state = 'stopped';
     this.idleReleaseInProgress = false;
+    this.sharedWriter = sharedWriter;
+    this.runtimeUsers = 0;
+    this.idleCheck = null;
+    this.idleRetirement = null;
     this.runtimeGeneration = 0;
     this.client = null;
     this.runtimeResetPromise = null;
@@ -353,7 +359,10 @@ export class CodexAppServerService extends EventEmitter {
 
   #attachClientHandlers(client) {
     client.on('notification', ({ method, params }) => {
-      if (this.client === client) this.#handleNotification(method, params);
+      if (this.client === client) {
+        this.#handleNotification(method, params);
+        this.#scheduleIdleHandoff();
+      }
     });
     client.on('exited', (err) => {
       if (this.client === client) this.#transportFailure(err);
@@ -383,7 +392,7 @@ export class CodexAppServerService extends EventEmitter {
     client.onServerRequest = async (method, params, ctx) => {
       // Reverse requests are forwarded non-blocking; the service keeps its
       // own typed routing and never auto-accepts.
-      return this.#handleServerRequest(method, params, { ...ctx, client });
+      return this.withRuntimeWork(() => this.#handleServerRequest(method, params, { ...ctx, client }));
     };
   }
 
@@ -653,6 +662,27 @@ export class CodexAppServerService extends EventEmitter {
             params.config = recovered.nativeConfig;
             continue;
           }
+          const resumeRejected = error?.code === 'RPC_ERROR' && error.rpcCode === -32600
+            && error.method === 'thread/resume';
+          const occupied = error?.message === `thread ${threadId} already has an active writer`;
+          const closing = error?.message === `thread ${threadId} is closing; retry thread/resume after the thread is closed`;
+          if (this.sharedWriter && operation) {
+            if (!resumeRejected || (!occupied && !closing)) throw error;
+            if (!operation.writerWaitController) {
+              operation.writerWaitController = new AbortController();
+              this.emit('codex_event', this.#envelope({
+                kind: 'writerWaiting', threadId, clientOperationId: operation.clientOperationId,
+                payload: { message: 'Waiting for the other Codex writer to finish.' },
+              }));
+            }
+            if (!operation.cancelRequested && !operation.settled) {
+              await pause(Math.min(250 * (attempt + 1), 2000), undefined,
+                { signal: operation.writerWaitController.signal }).catch(error => {
+                if (error.name !== 'AbortError') throw error;
+              });
+            }
+            continue;
+          }
           const delay = THREAD_RESUME_RETRY_DELAYS_MS[attempt];
           if (delay === undefined || error?.code !== 'RPC_ERROR' || error?.rpcCode !== -32600
               || error?.method !== 'thread/resume'
@@ -858,7 +888,7 @@ export class CodexAppServerService extends EventEmitter {
    * promise (optionally awaited by the daemon) settles with the operation
    * outcome exactly once at the native terminal.
    */
-  enqueueOperation({ kind, threadId, clientMessageId = null, settings = undefined, markerPayload = null }) {
+  enqueueOperation({ kind, threadId, clientMessageId = null, settings = undefined, markerPayload = null, beforeDispatch = null }) {
     if (this.idleReleaseInProgress) {
       throw new ClassifiedError('THREAD_RELEASING', 'Codex thread is being released for deletion');
     }
@@ -879,11 +909,12 @@ export class CodexAppServerService extends EventEmitter {
     // Snapshot the payload at enqueue time so later caller mutations cannot
     // leak into a queued turn (additionalContext holds changing editor state).
     const operation = this.#createOperation({ kind, threadId, clientMessageId, markerPayload: structuredClone(markerPayload) });
+    operation.beforeDispatch = beforeDispatch;
     // Freeze the latest desired settings revision at enqueue time (D8).
     operation.frozenSettings = settings !== undefined
       ? structuredClone({ ...(this.desiredSettings || {}), ...settings })
       : this.#freezeDesiredSettings();
-    if (settings !== undefined && kind === 'send') {
+    if (settings !== undefined && kind === 'send' && !beforeDispatch) {
       this.desiredSettings = { ...(this.desiredSettings || {}), ...structuredClone(settings) };
     }
     const promise = new Promise((resolvePromise) => {
@@ -977,6 +1008,19 @@ export class CodexAppServerService extends EventEmitter {
         return;
       }
 
+      if (operation.beforeDispatch) {
+        // Plan verification must read the latest turn after this operation has
+        // acquired the writer. An external turn can finish during acquisition.
+        try {
+          const previousSettings = this.desiredSettings;
+          await operation.beforeDispatch();
+          if (operation.settled || operation.cancelRequested) return;
+          if (this.desiredSettings === previousSettings) this.desiredSettings = structuredClone(operation.frozenSettings);
+        } catch (error) {
+          operation.validationError = error;
+          throw error;
+        }
+      }
       const mode = operation.frozenSettings?.collaborationMode;
       if (operation.frozenSettings && !operation.frozenSettings.cwdExplicit && this.effectiveSettings?.cwd) {
         operation.frozenSettings.cwd = this.effectiveSettings.cwd;
@@ -1230,6 +1274,7 @@ export class CodexAppServerService extends EventEmitter {
       }
     }
     operation.settled = true;
+    operation.writerWaitController?.abort();
     if (outcome !== 'completed') this.#closeAsyncQuestions(operation.threadId, operation.nativeTurnId);
     operation.outcome = outcome;
     operation.dispatchPhase = 'terminal';
@@ -1264,6 +1309,7 @@ export class CodexAppServerService extends EventEmitter {
       this.#maybeRebuildAtIdleBoundary();
     }
     operation.settlePromise?.({ outcome, error });
+    this.#scheduleIdleHandoff();
   }
 
   // ==========================================================================
@@ -1282,6 +1328,11 @@ export class CodexAppServerService extends EventEmitter {
     }
     this.runtimeFingerprint = fingerprint;
     this.launchOptions = launchOptions ?? this.launchOptions;
+    if (this.sharedWriter && ['stopped', 'failed', 'draining'].includes(this.state)) {
+      // The next generation already uses the new factory and launch options.
+      this.pendingRebuild = false;
+      return { rebuild: 'deferred' };
+    }
     this.pendingRebuild = true;
     const idle = !this.busy && this.queue.length === 0 && !this.bootstrapInFlight
       && this.state === 'ready';
@@ -1294,7 +1345,7 @@ export class CodexAppServerService extends EventEmitter {
       return;
     }
     if (this.busy || this.bootstrapInFlight || this.queue.length > 0
-        || this.state !== 'ready') {
+        || this.state !== 'ready' || this.sharedWriter && this.#hasNativeWork()) {
       // Busy or non-empty queue: the rebuild happens at the next empty-queue
       // boundary (D3); queued operations keep their dispatch order.
       return;
@@ -1306,6 +1357,7 @@ export class CodexAppServerService extends EventEmitter {
 
   async #rebuildRuntime() {
     await this.resetRuntime({ reason: 'launch-config-change' });
+    if (this.sharedWriter) return;
     await this.ensureRuntime();
     // Cold resume applies new developer instructions and clears temporary
     // acceptForSession/session grants (upper layer listens for threadResumed).
@@ -1582,6 +1634,22 @@ export class CodexAppServerService extends EventEmitter {
     const turnId = params?.turnId ?? null;
     const itemId = params?.item?.id ?? null;
     const itemType = params?.item?.type ?? params?.item?.itemType ?? null;
+    // Some CLIs announce a child through its parent's activity instead of
+    // delivering the child's turn notifications to the parent subscriber.
+    const item = params.item;
+    if (itemType === 'subAgentActivity' && item.agentThreadId && item.agentThreadId !== threadId) {
+      const child = this.#recordThreadRelation(item.agentThreadId);
+      if (item.kind === 'started') child.state = 'running';
+      if (['completed', 'interrupted'].includes(item.kind)) child.state = 'idle';
+    }
+    if (itemType === 'collabAgentToolCall') {
+      for (const [childId, agent] of Object.entries(item.agentsStates ?? {})) {
+        if (childId === threadId || !item.receiverThreadIds?.includes(childId)) continue;
+        const child = this.#recordThreadRelation(childId);
+        if (['running', 'pendingInit'].includes(agent?.status)) child.state = 'running';
+        if (['completed', 'interrupted', 'errored', 'shutdown', 'notFound'].includes(agent?.status)) child.state = 'idle';
+      }
+    }
     let safeItem = this.privacyIndex?.redact(params?.item, { threadId, turnId, itemId }) ?? params?.item;
     if (['contextCompaction', 'reasoning'].includes(itemType) && safeItem && !safeItem.status) {
       safeItem = { ...safeItem, status: method === 'item/completed' ? 'completed' : 'inProgress' };
@@ -1872,6 +1940,7 @@ export class CodexAppServerService extends EventEmitter {
       return { stopped: true, reason: 'already-requested' };
     }
     operation.cancelRequested = true;
+    operation.writerWaitController?.abort();
     operation.cancelRequestedAt = Date.now();
     if (operation.cancelTimer) {
       clearTimeout(operation.cancelTimer);
@@ -2249,6 +2318,7 @@ export class CodexAppServerService extends EventEmitter {
     }
     this.client.replyServerRequest(rpcId, validation.result);
     this.pendingInteractions.delete(rpcId);
+    this.#scheduleIdleHandoff();
     return true;
   }
 
@@ -2262,6 +2332,7 @@ export class CodexAppServerService extends EventEmitter {
     }
     this.client?.replyServerError(rpcId, code, message);
     this.pendingInteractions.delete(rpcId);
+    this.#scheduleIdleHandoff();
     return true;
   }
 
@@ -2287,6 +2358,7 @@ export class CodexAppServerService extends EventEmitter {
   #resolveAsyncQuestion(id, interaction) {
     if (this.pendingInteractions.get(id) !== interaction) return;
     this.pendingInteractions.delete(id);
+    this.#scheduleIdleHandoff();
     this.emit('codex_event', this.#envelope({ kind: 'interactionResolved', threadId: interaction.threadId,
       turnId: interaction.turnId, itemId: interaction.itemId, payload: { rpcId: id, method: interaction.method } }));
   }
@@ -2381,10 +2453,11 @@ export class CodexAppServerService extends EventEmitter {
       if (!this.rootThreadId) {
         this.rootThreadId = threadId;
       }
-      if (!this.#isThreadLoaded(threadId)) {
+      if (!this.sharedWriter && !this.#isThreadLoaded(threadId)) {
         await this.#resumeThread(threadId);
       }
     }
+    this.#scheduleIdleHandoff();
     return { runtimeGeneration: this.runtimeGeneration, state: this.state };
   }
 
@@ -2406,10 +2479,12 @@ export class CodexAppServerService extends EventEmitter {
       // still use includeTurns; retain it until full native reads are retired.
       params = { ...params, includeTurns: false, excludeTurns: true };
     }
-    await this.ensureRuntime();
-    const response = await this.client.request(method, params, { timeoutMs: 30_000 });
-    if (this.privacyIndex?.load) await this.privacyIndex.load();
-    return method.startsWith('thread/') ? this.#redactNativeProjection(response, params) : response;
+    return this.withRuntimeWork(async () => {
+      await this.ensureRuntime();
+      const response = await this.client.request(method, params, { timeoutMs: 30_000 });
+      if (this.privacyIndex?.load) await this.privacyIndex.load();
+      return method.startsWith('thread/') ? this.#redactNativeProjection(response, params) : response;
+    });
   }
 
   /** Save a name on the owned native root without opening or resuming another writer. */
@@ -2481,16 +2556,62 @@ export class CodexAppServerService extends EventEmitter {
     return await operation.promise;
   }
 
+  /** Keep auxiliary work (including the asynchronous title task) on its writer. */
+  async withRuntimeWork(work) {
+    this.runtimeUsers++;
+    try {
+      return await work();
+    } finally {
+      this.runtimeUsers--;
+      this.#scheduleIdleHandoff();
+    }
+  }
+
+  #hasNativeWork() {
+    return this.busy || this.bootstrapInFlight
+      || this.pendingInteractions.size > 0 || this.client?.serverRequests?.size > 0
+      || this.threadResumes.size > 0 || this.operations.size > 0 || this.queue.length > 0
+      || [...this.threads.values()].some(thread => thread.state === 'running' || thread.state === 'loading');
+  }
+
+  #scheduleIdleHandoff() {
+    if (!this.sharedWriter || this.idleCheck || this.state !== 'ready' || this.busy) return;
+    // Coalesce notifications from the terminal frame and let queued work,
+    // including a descendant's start, register before deciding to close.
+    this.idleCheck = setTimeout(() => {
+      this.idleCheck = null;
+      if (this.state !== 'ready' || this.#hasNativeWork() || this.runtimeUsers > 0) return;
+      if (this.pendingRebuild) {
+        this.#maybeRebuildAtIdleBoundary();
+      } else {
+        this.idleRetirement = this.#handoffIdleWriter();
+      }
+    }, 50);
+    this.idleCheck.unref?.();
+  }
+
+  async #handoffIdleWriter() {
+    // No cancellation, reset event or loss of the reviewed plan. New callers
+    // see draining and can only use a fresh child after this writer exits.
+    this.#setState('draining');
+    this.client.close();
+    await this.client.waitForExit();
+    this.client = null;
+    for (const thread of this.threads.values()) thread.state = 'unloaded';
+    this.effectiveSettings = null;
+    this.threadTokenTotals.clear();
+    this.idleRetirement = null;
+    if (!this.runtimeResetPromise) {
+      this.#setState('stopped');
+      this.#drainQueue();
+    }
+  }
+
   /** Refuse deletion while any work still belongs to this channel runtime. */
   assertIdleForRelease() {
-    // Native descendants do not own FIFO operations. Their turns and resumes
-    // must finish before a release can retire the entire channel runtime.
-    if (this.busy || this.bootstrapInFlight || this.pendingInteractions.size > 0
-        || this.threadResumes.size > 0
-        || [...this.threads.values()].some(thread => thread.state === 'running' || thread.state === 'loading')
-        || this.queue.some(operation => !operation.settled)
-        || [...this.operations.values()].some(operation => !operation.settled)
-        || !['ready', 'stopped', 'failed'].includes(this.state) || this.idleReleaseInProgress) {
+    if (this.#hasNativeWork() || this.runtimeUsers > 0
+        || !(['ready', 'stopped', 'failed'].includes(this.state) || this.idleRetirement)
+        || this.idleReleaseInProgress) {
       throw new ClassifiedError('SESSION_RUNNING', 'Codex session has pending work and cannot be deleted');
     }
   }
@@ -2569,7 +2690,11 @@ export class CodexAppServerService extends EventEmitter {
       }
     }
     const client = this.client;
-    if (client) {
+    if (this.idleRetirement) {
+      // The idle owner already closed this child. The explicit reset owns
+      // cleanup and the subsequent queue drain once that exit is confirmed.
+      await this.idleRetirement;
+    } else if (client) {
       client.close();
       await client.waitForExit();
     }
