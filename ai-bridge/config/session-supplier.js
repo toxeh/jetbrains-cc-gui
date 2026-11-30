@@ -117,12 +117,19 @@ function buildManagedCodexOverride(selection, baseEnv) {
     if (!apiKey && entry?.env_key && /^[A-Za-z_][A-Za-z0-9_]*$/.test(entry.env_key) && !isDangerousEnvVar(entry.env_key)) {
       apiKey = baseEnv[entry.env_key] || '';
     }
-    if (!apiKey) throw unavailable();
+    // Relay configs keep the credential on the provider entry. Launch moves it
+    // into a child env var; requiring OPENAI_API_KEY here rejected those suppliers.
+    const bearer = typeof entry?.experimental_bearer_token === 'string'
+      ? entry.experimental_bearer_token.trim() : '';
+    if (!apiKey && !bearer) throw unavailable();
     // A dedicated child-only key prevents the global auth.json from selecting another supplier.
     const providerId = 'ccgui_session';
     const providerEntry = entry ? { ...entry } : { name: 'OpenAI', wire_api: 'responses' };
-    providerEntry.env_key = 'CODEX_API_KEY';
+    if (bearer) providerEntry.experimental_bearer_token = bearer;
+    else providerEntry.env_key = 'CODEX_API_KEY';
     providerEntry.requires_openai_auth = false;
+    // Codex 0.172 rejects this display-name table and warns on every thread start.
+    delete providerEntry.models;
     delete config.model_aliases;
     delete config.model_provider;
     config.model_providers = { [providerId]: providerEntry };

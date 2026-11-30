@@ -70,7 +70,15 @@ public final class GeminiPlanUsageService {
     static final long CLI_STATUS_UNUSABLE_TTL_MS = 60_000L;
     /** Max age for serving a stale cached payload after repeated probe failures. */
     static final long STALE_MAX_MS = 30 * 60_000L;
-    private static final long PROBE_TIMEOUT_SECONDS = 15L;
+    /**
+     * Wall clock for one {@code agy -p "/usage"} process. agy 1.5 waits about
+     * 10s before silent keyring auth, then refreshes quota and runs the slash
+     * command; a live 1.5.10 probe printed the JSON and exited at ~17s. 15s
+     * killed that process during eligibility ({@code context canceled}) on
+     * every poll, so the bar never received a payload. 45s covers a slow
+     * {@code loadCodeAssist} without outliving the 120s poll.
+     */
+    private static final long PROBE_TIMEOUT_SECONDS = 45L;
     private static final long READER_JOIN_TIMEOUT_MS = 1_000L;
     private static final int MAX_OUTPUT_CHARS = 65_536;
 
@@ -453,6 +461,13 @@ public final class GeminiPlanUsageService {
             Thread readerThread = startOutputDrainThread(process, output);
 
             if (!process.waitFor(PROBE_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+                // The answer is one stdout line. If it is already there, a process
+                // that has not exited yet is still a successful probe.
+                readerThread.join(READER_JOIN_TIMEOUT_MS);
+                JsonObject late = lastJsonObject(output.snapshot());
+                if (late != null) {
+                    return late;
+                }
                 throw new IllegalStateException("agy /usage probe timed out after "
                         + PROBE_TIMEOUT_SECONDS + "s");
             }
