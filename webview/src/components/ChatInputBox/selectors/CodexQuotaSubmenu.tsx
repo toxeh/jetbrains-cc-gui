@@ -4,6 +4,7 @@ import {
   fetchCodexSubscriptionQuota,
   subscribeCodexSubscriptionQuota,
   type CodexSubscriptionQuotaSnapshot,
+  type CodexSubscriptionQuotaWindow,
 } from '../../../utils/codexSubscriptionQuotaCapabilities';
 import { getAppViewport } from '../../../utils/viewport';
 
@@ -26,6 +27,12 @@ function formatTokens(value: number): string {
   return Math.trunc(value).toLocaleString();
 }
 
+function quotaRow(defaultHours: number, window?: CodexSubscriptionQuotaWindow) {
+  const reset = window?.resetsAt;
+  const resetsAt = typeof reset === 'number' && Number.isFinite(reset) && reset > 0 ? reset : null;
+  return { defaultHours, window, resetsAt };
+}
+
 interface CodexQuotaSubmenuProps {
   id: string;
   anchorRef: RefObject<HTMLDivElement | null>;
@@ -45,14 +52,32 @@ export const CodexQuotaSubmenu = ({ id, anchorRef }: CodexQuotaSubmenuProps) => 
   const { t, i18n } = useTranslation();
   const panelRef = useRef<HTMLDivElement>(null);
   const [quota, setQuota] = useState<CodexSubscriptionQuotaSnapshot | null>(null);
+  const [now, setNow] = useState(Date.now);
   const [position, setPosition] = useState<QuotaPanelPosition | null>(null);
   const loading = quota === null;
 
   useEffect(() => {
-    const unsubscribe = subscribeCodexSubscriptionQuota(setQuota);
+    const unsubscribe = subscribeCodexSubscriptionQuota(snapshot => {
+      setNow(Date.now());
+      setQuota(snapshot);
+    });
     fetchCodexSubscriptionQuota();
     return unsubscribe;
   }, []);
+
+  const rows = [
+    quotaRow(5, quota?.windows.fiveHour),
+    quotaRow(168, quota?.windows.weekly),
+  ].filter(({ resetsAt }) => resetsAt === null || resetsAt > now);
+  const nextReset = Math.min(...rows.map(({ resetsAt }) => resetsAt ?? Infinity));
+
+  useEffect(() => {
+    if (!Number.isFinite(nextReset)) return;
+    // A monthly reset can exceed the browser's signed 32-bit timer limit.
+    const delay = Math.min(Math.max(0, nextReset - Date.now()), 2_147_483_647);
+    const timer = window.setTimeout(() => setNow(Date.now()), delay);
+    return () => window.clearTimeout(timer);
+  }, [nextReset, now]);
 
   const reposition = useCallback(() => {
     const anchor = anchorRef.current;
@@ -94,7 +119,7 @@ export const CodexQuotaSubmenu = ({ id, anchorRef }: CodexQuotaSubmenuProps) => 
 
   useLayoutEffect(() => {
     reposition();
-  }, [reposition, quota, t, position?.width]);
+  }, [reposition, quota, t, position?.width, rows.length]);
 
   useEffect(() => {
     window.addEventListener('resize', reposition);
@@ -107,8 +132,6 @@ export const CodexQuotaSubmenu = ({ id, anchorRef }: CodexQuotaSubmenuProps) => 
     };
   }, [anchorRef, reposition]);
 
-  const fiveHour = quota?.windows.fiveHour;
-  const weekly = quota?.windows.weekly;
   // API-key providers are billed per token and have no subscription quota,
   // so the window rows would only ever show "Unavailable" noise.
   const isApiKeyMode = quota?.reasonCode === 'api_key_mode';
@@ -125,11 +148,7 @@ export const CodexQuotaSubmenu = ({ id, anchorRef }: CodexQuotaSubmenuProps) => 
     return t('config.codexQuota.periodUsage', { period, defaultValue: 'Usage over {{period}}' });
   };
 
-  const renderWindowRow = (
-    defaultHours: number,
-    window: CodexSubscriptionQuotaSnapshot['windows']['fiveHour'] | undefined,
-    isLast: boolean,
-  ) => {
+  const renderWindowRow = ({ defaultHours, window, resetsAt }: ReturnType<typeof quotaRow>, index: number) => {
     const hours = window?.windowHours;
     const label = windowUsageLabel(typeof hours === 'number' && Number.isFinite(hours) && hours > 0 ? hours : defaultHours);
     const hasLimit = typeof window?.limitTokens === 'number' && Number.isFinite(window.limitTokens);
@@ -145,20 +164,17 @@ export const CodexQuotaSubmenu = ({ id, anchorRef }: CodexQuotaSubmenuProps) => 
         ? Math.max(0, Math.min(100, Math.round(((remainingTokens ?? 0) / (limitTokens ?? 1)) * 100)))
         : null;
     const hasUsedTokens = typeof window?.usedTokens === 'number' && Number.isFinite(window.usedTokens) && window.usedTokens > 0;
-    const resetsAt = typeof window?.resetsAt === 'number' && Number.isFinite(window.resetsAt)
-      ? new Date(window.resetsAt).toLocaleString()
-      : null;
     return (
-      <div style={SUBMENU_SECTION_STYLE}>
+      <div key={defaultHours} style={SUBMENU_SECTION_STYLE}>
         <div className="selector-option" style={SUBMENU_ROW_STYLE}>
           <span>{label}</span>
           <span className="model-description">
             {window
               ? remainingPercent !== null
-                ? resetsAt
+                ? resetsAt !== null
                   ? t('config.codexQuota.windowRemainingPercentWithReset', {
                       percent: remainingPercent,
-                      value: resetsAt,
+                      value: new Date(resetsAt).toLocaleString(),
                       defaultValue: '{{percent}}% remaining · Resets {{value}}',
                     })
                   : t('config.codexQuota.windowRemainingPercent', {
@@ -174,7 +190,7 @@ export const CodexQuotaSubmenu = ({ id, anchorRef }: CodexQuotaSubmenuProps) => 
               : t('config.codexQuota.windowUnavailable', { defaultValue: 'Unavailable' })}
           </span>
         </div>
-        {!isLast && <div style={SUBMENU_DIVIDER_STYLE} />}
+        {index < rows.length - 1 && <div style={SUBMENU_DIVIDER_STYLE} />}
       </div>
     );
   };
@@ -203,7 +219,7 @@ export const CodexQuotaSubmenu = ({ id, anchorRef }: CodexQuotaSubmenuProps) => 
           <span className="model-description">
             {isApiKeyMode
               ? t('config.codexQuota.apiKeyMode', { defaultValue: 'API key mode has no subscription quota' })
-              : quota?.status === 'ok'
+              : quota?.status === 'ok' && rows.length > 0
                 ? t('config.codexQuota.lastUpdated', {
                     value: new Date(quota.fetchedAt).toLocaleString(),
                     defaultValue: 'Updated {{value}}',
@@ -214,11 +230,10 @@ export const CodexQuotaSubmenu = ({ id, anchorRef }: CodexQuotaSubmenuProps) => 
             </span>
         </div>
       </div>
-      {!isApiKeyMode && (
+      {!isApiKeyMode && rows.length > 0 && (
         <>
           <div style={SUBMENU_DIVIDER_STYLE} />
-          {renderWindowRow(5, fiveHour, false)}
-          {renderWindowRow(168, weekly, true)}
+          {rows.map(renderWindowRow)}
         </>
       )}
     </div>
