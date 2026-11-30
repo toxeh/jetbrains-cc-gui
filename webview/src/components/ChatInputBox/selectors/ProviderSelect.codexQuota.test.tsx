@@ -36,6 +36,7 @@ describe('ProviderSelect Codex quota submenu', () => {
 
   afterEach(() => {
     cleanup();
+    vi.useRealTimers();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
@@ -169,7 +170,7 @@ describe('ProviderSelect Codex quota submenu', () => {
             windowHours: 5,
             usedPercent: 80,
             remainingPercent: 20,
-            resetsAt: 1748676960000,
+            resetsAt: Date.now() + 3_600_000,
             usedTokens: 0,
             limitTokens: null,
             remainingTokens: null,
@@ -183,7 +184,7 @@ describe('ProviderSelect Codex quota submenu', () => {
             windowHours: 168,
             usedPercent: 68,
             remainingPercent: 32,
-            resetsAt: 1748763360000,
+            resetsAt: Date.now() + 86_400_000,
             usedTokens: 0,
             limitTokens: null,
             remainingTokens: null,
@@ -228,6 +229,63 @@ describe('ProviderSelect Codex quota submenu', () => {
     const rows = within(screen.getByRole('tooltip'));
     expect(rows.getByText(firstLabel).parentElement?.textContent).toContain('20% remaining');
     expect(rows.getByText(secondLabel).parentElement?.textContent).toContain('70% remaining');
+  });
+
+  it('hides expired rows on delivery and removes the last row at its reset while open', () => {
+    vi.useFakeTimers();
+    render(<ProviderSelect value="claude" />);
+    fireEvent.click(screen.getByRole('button'));
+    fireEvent.mouseEnter(screen.getByRole('menuitemradio', { name: 'Codex' }));
+    const openedAt = Date.now();
+    act(() => { vi.advanceTimersByTime(1_000); });
+    act(() => {
+      window.updateCodexSubscriptionQuota?.(JSON.stringify({
+        status: 'ok', fetchedAt: openedAt,
+        windows: {
+          fiveHour: { remainingPercent: 2, resetsAt: openedAt + 500 },
+          weekly: { remainingPercent: 40, resetsAt: openedAt + 2_000 },
+        },
+      }));
+    });
+
+    const panel = within(screen.getByRole('tooltip'));
+    expect(panel.queryByText('5h usage')).toBeNull();
+    expect(panel.queryByText(/2% remaining/)).toBeNull();
+    act(() => { vi.advanceTimersByTime(999); });
+    expect(panel.getByText(/40% remaining/)).toBeTruthy();
+    act(() => { vi.advanceTimersByTime(1); });
+    expect(panel.queryByText('Weekly usage')).toBeNull();
+    expect(panel.queryByText(/40% remaining/)).toBeNull();
+    expect(panel.getByText('Unavailable')).toBeTruthy();
+  });
+
+  it('honors a replacement monthly reset and preserves a window with an unknown reset', () => {
+    vi.useFakeTimers();
+    render(<ProviderSelect value="claude" />);
+    fireEvent.click(screen.getByRole('button'));
+    fireEvent.mouseEnter(screen.getByRole('menuitemradio', { name: 'Codex' }));
+    const now = Date.now();
+    const month = 30 * 24 * 3_600_000;
+    for (const resetsAt of [now + 100, now + month]) {
+      act(() => {
+        window.updateCodexSubscriptionQuota?.(JSON.stringify({
+          status: 'ok', fetchedAt: now,
+          windows: {
+            fiveHour: { remainingPercent: 11, resetsAt: 0 },
+            weekly: { windowHours: 720, remainingPercent: 55, resetsAt },
+          },
+        }));
+      });
+    }
+
+    const panel = within(screen.getByRole('tooltip'));
+    // Cross the browser timer limit before reaching the monthly reset.
+    act(() => { vi.advanceTimersByTime(2_147_483_647); });
+    act(() => { vi.advanceTimersByTime(month - 2_147_483_647 - 1); });
+    expect(panel.getByText(/55% remaining/)).toBeTruthy();
+    act(() => { vi.advanceTimersByTime(1); });
+    expect(panel.queryByText('Monthly usage')).toBeNull();
+    expect(panel.getByText('11% remaining')).toBeTruthy();
   });
 
   it('shows unavailable rows when quota windows have no values', async () => {
